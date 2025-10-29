@@ -1,0 +1,866 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import {
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
+} from "@/components/ui/tabs";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+import { Label } from "@/components/ui/label";
+import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "@/components/ui/dialog";
+import { Progress } from "@/components/ui/progress";
+import { Switch } from "@/components/ui/switch";
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Badge } from "@/components/ui/badge";
+import { clsx } from "clsx";
+import { Check, Clock, Download, Info, Play, RefreshCw, Shield, Sparkles, Trash2, Upload, Users, Bug, ExternalLink, Monitor } from "lucide-react";
+
+// ----------------------- Utility Helpers -----------------------
+const uid = () => Math.random().toString(36).slice(2, 9);
+const save = (k, v) => localStorage.setItem(k, JSON.stringify(v));
+const load = (k, d) => {
+  try { return JSON.parse(localStorage.getItem(k) || "null") ?? d } catch { return d }
+}
+const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
+
+// Normalize any raw [0..rawMax] to [0..25]
+const normalizeTo25 = (raw, rawMax) => rawMax === 0 ? 0 : Math.round((raw / rawMax) * 25);
+
+// Robust member parser (commas, semicolons, new lines)
+const parseMembers = (text) => text
+  .split(/[\n,;]+/)
+  .map((s) => s.trim())
+  .filter(Boolean);
+
+// CSV helpers
+const toCSV = (rows) => {
+  if (!rows.length) return "";
+  const cols = Object.keys(rows[0]);
+  const esc = (s) => `"${String(s).replaceAll('"', '""')}"`;
+  return [cols.join(","), ...rows.map(r => cols.map(c => esc(r[c] ?? "")).join(","))].join("\n");
+}
+
+// ----------------------- Data: Question Banks -----------------------
+// Round 1 – Kahoot-style MCQs (10 Qs)
+const ROUND1_QS = [
+  { q: "Which of these is an example of AI used daily?", options: ["Google Maps", "Calculator", "Notepad", "Paint"], answer: 0, seconds: 20 },
+  { q: "What does 'AI' stand for?", options: ["Artificial Imagination", "Automated Intelligence", "Artificial Intelligence", "Augmented Input"], answer: 2, seconds: 15 },
+  { q: "Which assistant uses AI?", options: ["Siri", "Alexa", "Google Assistant", "All of these"], answer: 3, seconds: 15 },
+  { q: "AI can help teachers by...", options: ["Taking attendance", "Creating personalized quizzes", "Cleaning classrooms", "Making tea"], answer: 1, seconds: 20 },
+  { q: "Which company created ChatGPT?", options: ["Microsoft", "Google", "OpenAI", "Meta"], answer: 2, seconds: 15 },
+  { q: "What do we call AI that can recognize faces?", options: ["Voice AI", "Vision AI", "Sound AI", "Chatbot"], answer: 1, seconds: 20 },
+  { q: "Which of these is NOT AI?", options: ["Self-driving car", "Smartwatch steps tracker", "Manual stopwatch", "Voice translator"], answer: 2, seconds: 15 },
+  { q: "AI helps in which engineering fields?", options: ["Civil", "Chemical", "Mechanical", "All of these"], answer: 3, seconds: 20 },
+  { q: "Which movie features robots with human-like AI?", options: ["Wall‑E", "Iron Man", "Transformers", "All of these"], answer: 3, seconds: 20 },
+  { q: "AI in classrooms can...", options: ["Replace teachers", "Support teachers", "Ignore students", "Confuse students"], answer: 1, seconds: 20 },
+];
+
+// Round 4 – Rapid Fire banks
+const STAGE1_QS = [
+  { q: "What does ML stand for?", a: "Machine Learning" },
+  { q: "Name the AI that defeated Garry Kasparov.", a: "Deep Blue" },
+  { q: "Name a text-to-image AI.", a: "DALL·E / Midjourney / Stable Diffusion" },
+  { q: "The 'brain' of an AI system is called?", a: "Model / Algorithm" },
+  { q: "Name one Indian AI initiative.", a: "National AI Mission / AIRAWAT" },
+];
+
+const STAGE2_VISUAL = [
+  { prompt: "Robot arm sorting fruits", expect: "Computer Vision / Robotics" },
+  { prompt: "Chatbot UI screenshot", expect: "NLP / Conversational AI" },
+  { prompt: "Self-driving car radar view", expect: "Object Detection" },
+  { prompt: "MRI scan analyzed", expect: "AI in Healthcare" },
+];
+
+const STAGE3_BUZZ = [
+  { q: "2035: cars talk to prevent crashes. This is?", a: "IoT + AI / V2V with ML" },
+  { q: "Instant feedback on handwriting accuracy uses?", a: "Image Recognition / Pattern Analysis" },
+  { q: "Robots on Mars learn by trial & error.", a: "Reinforcement Learning" },
+  { q: "Computers 'see' and understand pictures.", a: "Computer Vision" },
+];
+
+// ----------------------- Types -----------------------
+/** Team type */
+const newTeam = (name = "Team", color = "sky", members = []) => ({
+  id: uid(),
+  name,
+  color,
+  members,
+  r1: { raw: 0, norm: 0 },
+  r2: { written: 0, oral: 0, raw: 0, norm: 0 },
+  r3: { raw: 0, norm: 0 },
+  r4: { raw: 0, norm: 0 },
+  total: 0,
+});
+
+const COLORS = ["sky", "violet", "emerald", "rose", "amber", "indigo", "cyan", "fuchsia", "lime", "orange"];
+
+// ----------------------- Main App -----------------------
+export default function InvictusAIQuizApp() {
+  // detect viewer window (read-only audience view)
+  const isViewer = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('viewer') === '1';
+
+  const [teams, setTeams] = useState(() => (isViewer ? [] : load("invictus_teams", [])));
+  const [activeTab, setActiveTab] = useState(isViewer ? "setup" : "setup");
+  const [hostMode, setHostMode] = useState(() => (isViewer ? false : load("invictus_hostMode", true)));
+
+  // broadcast channel for audience view sync
+  const channelRef = useRef(null);
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('BroadcastChannel' in window)) return;
+    const ch = new BroadcastChannel('invictus-quiz');
+    channelRef.current = ch;
+    if (!isViewer) {
+      // host: respond to "hello" and push initial state
+      ch.onmessage = (ev) => {
+        if (ev.data?.type === 'HELLO') ch.postMessage({ type: 'STATE', payload: { teams } });
+      };
+      // announce state on load as well
+      ch.postMessage({ type: 'STATE', payload: { teams } });
+    } else {
+      // viewer: listen for state
+      ch.onmessage = (ev) => {
+        if (ev.data?.type === 'STATE' && ev.data.payload?.teams) {
+          setTeams(ev.data.payload.teams);
+        }
+      };
+      // greet host
+      ch.postMessage({ type: 'HELLO' });
+    }
+    return () => ch.close();
+  }, []);
+
+  // persist only on host
+  useEffect(() => { if (!isViewer) save("invictus_teams", teams) }, [teams, isViewer]);
+  useEffect(() => { if (!isViewer) save("invictus_hostMode", hostMode) }, [hostMode, isViewer]);
+
+  // whenever host teams change, broadcast to viewers
+  useEffect(() => {
+    if (isViewer) return;
+    try { channelRef.current?.postMessage({ type: 'STATE', payload: { teams } }); } catch {}
+  }, [JSON.stringify(teams), isViewer]);
+
+  const addTeam = () => setTeams((t) => [...t, newTeam(`Team ${t.length + 1}`, COLORS[t.length % COLORS.length])]);
+  const removeTeam = (id) => setTeams((t) => t.filter((x) => x.id !== id));
+  const updateTeam = (id, patch) => setTeams((t) => t.map((x) => (x.id === id ? { ...x, ...patch } : x)));
+
+  // --------- Leaderboard & export ---------
+  const recomputeTotals = () => {
+    setTeams((ts) => ts.map((t) => ({ ...t, total: (t.r1.norm || 0) + (t.r2.norm || 0) + (t.r3.norm || 0) + (t.r4.norm || 0) })));
+  };
+  useEffect(() => { recomputeTotals(); }, []);
+  useEffect(() => { recomputeTotals(); }, [teams.map((t) => [t.r1.norm, t.r2.norm, t.r3.norm, t.r4.norm].join("|"))]);
+
+  const exportCSV = () => {
+    const rows = teams.map((t) => ({
+      Team: t.name,
+      Members: t.members.join("; "),
+      Round1_Norm25: t.r1.norm,
+      Round2_Norm25: t.r2.norm,
+      Round3_Norm25: t.r3.norm,
+      Round4_Norm25: t.r4.norm,
+      Total100: t.total,
+    }));
+    const csv = "\uFEFF" + toCSV(rows); // add BOM for Excel
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `INVICTUS_AI_Quiz_Scores_${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const masterReset = () => {
+    if (!confirm("This will clear all teams and scores. Continue?")) return;
+    setTeams([]);
+    if (!isViewer) {
+      try { localStorage.removeItem("invictus_teams"); localStorage.removeItem("invictus_hostMode"); } catch {}
+    }
+    setHostMode(true);
+    setActiveTab("setup");
+  };
+
+  const openAudienceLeaderboard = () => {
+    const base = window.location.origin + window.location.pathname;
+    window.open(`${base}?viewer=1`, "AudienceLeaderboard", "noopener,width=1100,height=800");
+  };
+
+  const readOnly = isViewer || !hostMode;
+
+  return (
+    <div className="min-h-screen bg-gradient-to-b from-slate-50 to-slate-100 p-4 md:p-8">
+      <header className="flex items-center justify-between mb-4">
+        <div>
+          <h1 className="text-2xl md:text-3xl font-bold tracking-tight">INVICTUS • AI Quiz Engine</h1>
+          <p className="text-sm text-slate-600">CBC‑inspired intraschool event · Class IX–X · Rounds 1–4 · Auto‑scoring & exports</p>
+        </div>
+        <div className="flex items-center gap-2">
+          <Badge variant={readOnly ? "outline" : "secondary"} className="rounded-full text-xs">{readOnly ? "Audience / User" : "Host Mode"}</Badge>
+          {!isViewer && (
+            <Switch checked={hostMode} onCheckedChange={setHostMode} />
+          )}
+          {!isViewer && (
+            <Button variant="outline" onClick={exportCSV} className="gap-2"><Download className="h-4 w-4"/>Export CSV</Button>
+          )}
+          {!isViewer && (
+            <Button variant="secondary" onClick={openAudienceLeaderboard} className="gap-2"><ExternalLink className="h-4 w-4"/>Audience View</Button>
+          )}
+        </div>
+      </header>
+
+      <Tabs value={activeTab} onValueChange={setActiveTab} className="space-y-4">
+        <TabsList className="grid grid-cols-6 w-full md:w-auto">
+          <TabsTrigger value="setup">Setup</TabsTrigger>
+          <TabsTrigger value="r1">Round 1</TabsTrigger>
+          <TabsTrigger value="r2">Round 2</TabsTrigger>
+          <TabsTrigger value="r3">Round 3</TabsTrigger>
+          <TabsTrigger value="r4">Finale</TabsTrigger>
+          <TabsTrigger value="tests" className="text-rose-600">Dev Tests</TabsTrigger>
+        </TabsList>
+
+        {/* ------------- SETUP TAB ------------- */}
+        <TabsContent value="setup">
+          <div className="grid md:grid-cols-3 gap-4">
+            <Card className="md:col-span-2">
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2"><Users className="h-5 w-5"/>Teams</CardTitle>
+              </CardHeader>
+              <CardContent>
+                <div className="flex flex-wrap gap-3 mb-4">
+                  {teams.map((t) => (
+                    <div key={t.id} className={clsx("border rounded-2xl p-3 bg-white shadow-sm w-full md:w-[calc(50%-0.5rem)] lg:w-[calc(33%-0.5rem)]", `border-${t.color}-300`)}>
+                      <div className="flex items-center justify-between mb-2">
+                        <Input disabled={readOnly} value={t.name} onChange={(e)=>updateTeam(t.id,{ name:e.target.value })} className="font-semibold" />
+                        <div className="flex items-center gap-2">
+                          <Select value={t.color} onValueChange={(v)=>updateTeam(t.id,{ color:v })}>
+                            <SelectTrigger className="w-28" disabled={readOnly}><SelectValue /></SelectTrigger>
+                            <SelectContent>
+                              {COLORS.map((c) => <SelectItem key={c} value={c}>{c}</SelectItem>)}
+                            </SelectContent>
+                          </Select>
+                          {!readOnly && (
+                            <Button variant="ghost" size="icon" onClick={()=>removeTeam(t.id)}><Trash2 className="h-4 w-4"/></Button>
+                          )}
+                        </div>
+                      </div>
+                      <Label className="text-xs">Members (comma / newline separated)</Label>
+                      <Input
+                        disabled={readOnly}
+                        placeholder="Name1, Name2, Name3, Name4"
+                        value={t.members.join(", ")}
+                        onChange={(e)=>updateTeam(t.id,{ members: parseMembers(e.target.value) })}
+                      />
+                      <div className="mt-3 grid grid-cols-2 gap-2 text-xs">
+                        <Badge variant="outline">R1: {t.r1.norm}/25</Badge>
+                        <Badge variant="outline">R2: {t.r2.norm}/25</Badge>
+                        <Badge variant="outline">R3: {t.r3.norm}/25</Badge>
+                        <Badge variant="outline">R4: {t.r4.norm}/25</Badge>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                {!readOnly && (
+                  <div className="flex gap-2">
+                    <Button onClick={addTeam} className="gap-2"><Sparkles className="h-4 w-4"/>Add Team</Button>
+                    <Dialog>
+                      <DialogTrigger asChild>
+                        <Button variant="outline" className="gap-2"><Upload className="h-4 w-4"/>Bulk Add</Button>
+                      </DialogTrigger>
+                      <DialogContent>
+                        <DialogHeader>
+                          <DialogTitle>Paste names (one per line). We'll auto‑pack into teams of 4.</DialogTitle>
+                        </DialogHeader>
+                        <BulkAdd onCreate={(newTeams)=> setTeams(newTeams)} />
+                      </DialogContent>
+                    </Dialog>
+                    <Button variant="destructive" onClick={masterReset} className="gap-2 ml-auto"><RefreshCw className="h-4 w-4"/>Master Reset</Button>
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader>
+                <CardTitle className="flex items-center gap-2"><Shield className="h-5 w-5"/>Event Settings</CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-3 text-sm">
+                <p>• Scores are normalized per round to <b>25</b> and summed to <b>100</b>.</p>
+                <p>• Use the tabs to run each round. Leaderboard updates live.</p>
+                <p>• Export results anytime as CSV.</p>
+                {!isViewer && <p>• Click <b>Audience View</b> to open a read-only leaderboard in a separate window (sync via BroadcastChannel).</p>}
+                <p className="text-slate-500">Tip: Keep this page open on projector; control from another device synced via screen share.</p>
+              </CardContent>
+            </Card>
+          </div>
+
+          <Leaderboard teams={teams} />
+        </TabsContent>
+
+        {/* ------------- ROUND 1: MCQ ------------- */}
+        <TabsContent value="r1">
+          <Round1 teams={teams} setTeams={setTeams} readOnly={readOnly} />
+          <Leaderboard teams={teams} />
+        </TabsContent>
+
+        {/* ------------- ROUND 2: AI in Action ------------- */}
+        <TabsContent value="r2">
+          <Round2 teams={teams} setTeams={setTeams} readOnly={readOnly} />
+          <Leaderboard teams={teams} />
+        </TabsContent>
+
+        {/* ------------- ROUND 3: AI Solves It ------------- */}
+        <TabsContent value="r3">
+          <Round3 teams={teams} setTeams={setTeams} readOnly={readOnly} />
+          <Leaderboard teams={teams} />
+        </TabsContent>
+
+        {/* ------------- ROUND 4: Finale ------------- */}
+        <TabsContent value="r4">
+          <Round4 teams={teams} setTeams={setTeams} readOnly={readOnly} />
+          <Leaderboard teams={teams} />
+        </TabsContent>
+
+        {/* ------------- DEV TESTS ------------- */}
+        <TabsContent value="tests">
+          <DevTests />
+        </TabsContent>
+      </Tabs>
+    </div>
+  );
+}
+
+// ----------------------- Components -----------------------
+function Leaderboard({ teams }){
+  const sorted = [...teams].sort((a,b) => b.total - a.total);
+  return (
+    <Card className="mt-6">
+      <CardHeader>
+        <CardTitle>Live Leaderboard</CardTitle>
+      </CardHeader>
+      <CardContent>
+        <div className="overflow-x-auto">
+          <table className="min-w-full text-sm">
+            <thead>
+              <tr className="text-left text-slate-500">
+                <th className="py-2 pr-4">#</th>
+                <th className="py-2 pr-4">Team</th>
+                <th className="py-2 pr-4">Members</th>
+                <th className="py-2 pr-4">R1</th>
+                <th className="py-2 pr-4">R2</th>
+                <th className="py-2 pr-4">R3</th>
+                <th className="py-2 pr-4">R4</th>
+                <th className="py-2 pr-4">Total / 100</th>
+              </tr>
+            </thead>
+            <tbody>
+              {sorted.map((t, i) => (
+                <tr key={t.id} className="border-t">
+                  <td className="py-2 pr-4">{i+1}</td>
+                  <td className="py-2 pr-4 font-medium">{t.name}</td>
+                  <td className="py-2 pr-4 text-slate-600">{t.members.join(", ")}</td>
+                  <td className="py-2 pr-4">{t.r1?.norm ?? 0}</td>
+                  <td className="py-2 pr-4">{t.r2?.norm ?? 0}</td>
+                  <td className="py-2 pr-4">{t.r3?.norm ?? 0}</td>
+                  <td className="py-2 pr-4">{t.r4?.norm ?? 0}</td>
+                  <td className="py-2 pr-4 font-semibold">{t.total ?? 0}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </CardContent>
+    </Card>
+  )
+}
+
+function BulkAdd({ onCreate }){
+  const [raw, setRaw] = useState("");
+  const [shuffle, setShuffle] = useState(true);
+
+  const makeTeams = () => {
+    const names = parseMembers(raw);
+    const pool = shuffle ? names.sort(()=>Math.random()-0.5) : names;
+    const t = [];
+    for (let i=0;i<pool.length;i+=4){
+      const group = pool.slice(i,i+4);
+      if (group.length){
+        t.push(newTeam(`Team ${t.length+1}`, COLORS[t.length % COLORS.length], group));
+      }
+    }
+    onCreate(t);
+  };
+
+  return (
+    <div className="space-y-3">
+      <Textarea rows={10} placeholder={"Paste names, one per line (or comma/semicolon separated)."} value={raw} onChange={(e)=>setRaw(e.target.value)} />
+      <div className="flex items-center gap-2">
+        <Switch checked={shuffle} onCheckedChange={setShuffle} />
+        <span className="text-sm">Shuffle before grouping</span>
+      </div>
+      <Button onClick={makeTeams} className="gap-2"><Check className="h-4 w-4"/>Create Teams</Button>
+    </div>
+  );
+}
+
+// ----------------------- ROUND 1: MCQ -----------------------
+function Round1({ teams, setTeams, readOnly }){
+  const [qIndex, setQIndex] = useState(0);
+  const [running, setRunning] = useState(false);
+  const [timeLeft, setTimeLeft] = useState(ROUND1_QS[0].seconds);
+  const [answers, setAnswers] = useState({}); // teamId -> option index
+  const timerRef = useRef(null);
+
+  useEffect(()=>{ setTimeLeft(ROUND1_QS[qIndex].seconds); setAnswers({}); }, [qIndex]);
+
+  useEffect(()=>{
+    if (!running) { clearInterval(timerRef.current); return; }
+    timerRef.current = setInterval(()=>{
+      setTimeLeft(prev => {
+        if (prev <= 1){ clearInterval(timerRef.current); setRunning(false); return 0; }
+        return prev - 1;
+      })
+    }, 1000);
+    return ()=> clearInterval(timerRef.current);
+  }, [running, qIndex]);
+
+  const submitScores = () => {
+    const q = ROUND1_QS[qIndex];
+    const maxScorePerQ = 1000; // Kahoot‑style cap
+    const updated = teams.map((t) => {
+      const ans = answers[t.id];
+      let add = 0;
+      if (ans !== undefined && ans === q.answer){
+        // speed bonus proportional to time left
+        const speedBonus = (timeLeft / q.seconds);
+        add = Math.round(maxScorePerQ * (0.7 + 0.3 * speedBonus));
+      }
+      const newRaw = (t.r1.raw || 0) + add;
+      return { ...t, r1: { raw: newRaw, norm: 0 } };
+    });
+    // Normalize across all questions (max possible = 1000 per q * total Qs)
+    const rawMax = 1000 * ROUND1_QS.length;
+    const normalized = updated.map((t) => ({
+      ...t,
+      r1: { ...t.r1, norm: normalizeTo25(t.r1.raw, rawMax) }
+    }));
+    setTeams(normalized);
+  };
+
+  const q = ROUND1_QS[qIndex];
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2"><Play className="h-5 w-5"/>Round 1 · MCQ (Kahoot‑style)</CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        <div className="grid md:grid-cols-3 gap-4">
+          <div className="md:col-span-2 p-4 rounded-2xl bg-white shadow-sm border">
+            <div className="flex items-center justify-between mb-2">
+              <span className="text-slate-500 text-sm">Question {qIndex+1} / {ROUND1_QS.length}</span>
+              <div className="flex items-center gap-2"><Clock className="h-4 w-4"/><span className="font-semibold">{timeLeft}s</span></div>
+            </div>
+            <h3 className="text-xl font-semibold mb-3">{q.q}</h3>
+            <div className="grid md:grid-cols-2 gap-3">
+              {q.options.map((opt, i) => (
+                <div key={i} className={clsx("p-3 rounded-xl border", i === q.answer ? "border-emerald-300" : "border-slate-200")}>
+                  <div className="font-medium">{String.fromCharCode(65+i)}. {opt}</div>
+                </div>
+              ))}
+            </div>
+            <div className="mt-4">
+              <Progress value={(timeLeft / q.seconds) * 100} />
+            </div>
+          </div>
+
+          <div className="space-y-3">
+            {!readOnly && (
+              <div className="flex gap-2">
+                <Button onClick={()=>setRunning(true)} className="gap-2"><Play className="h-4 w-4"/>Start</Button>
+                <Button variant="outline" onClick={()=>{setRunning(false); setTimeLeft(q.seconds);}} className="gap-2"><RefreshCw className="h-4 w-4"/>Reset</Button>
+              </div>
+            )}
+            <p className="text-sm text-slate-600">Collect team answers while timer runs. {readOnly ? "(Waiting for host)" : "Click Score when time is up."}</p>
+            {!readOnly && (
+              <Dialog>
+                <DialogTrigger asChild>
+                  <Button variant="secondary" className="w-full">Enter Team Answers</Button>
+                </DialogTrigger>
+                <DialogContent>
+                  <DialogHeader>
+                    <DialogTitle>Team Answers – Q{qIndex+1}</DialogTitle>
+                  </DialogHeader>
+                  <div className="grid md:grid-cols-2 gap-3">
+                    {teams.map((t) => (
+                      <div key={t.id} className="p-3 rounded-xl border bg-white">
+                        <div className="font-medium mb-2">{t.name}</div>
+                        <RadioGroup value={String(answers[t.id] ?? "")} onValueChange={(v)=>setAnswers((a)=>({...a,[t.id]: Number(v)}))}>
+                          {q.options.map((opt,i)=>(
+                            <div key={i} className="flex items-center space-x-2">
+                              <RadioGroupItem value={String(i)} id={`${t.id}_${i}`} />
+                              <Label htmlFor={`${t.id}_${i}`}>{String.fromCharCode(65+i)}</Label>
+                            </div>
+                          ))}
+                        </RadioGroup>
+                      </div>
+                    ))}
+                  </div>
+                  <Button onClick={submitScores} className="mt-2">Score this Question</Button>
+                </DialogContent>
+              </Dialog>
+            )}
+            {!readOnly && (
+              <div className="flex items-center gap-2">
+                <Button onClick={()=> setQIndex((i) => clamp(i-1,0,ROUND1_QS.length-1))} variant="outline">Prev</Button>
+                <Button onClick={()=> setQIndex((i) => clamp(i+1,0,ROUND1_QS.length-1))}>Next</Button>
+              </div>
+            )}
+          </div>
+        </div>
+      </CardContent>
+    </Card>
+  )
+}
+
+// ----------------------- ROUND 2: AI in Action -----------------------
+function Round2({ teams, setTeams, readOnly }){
+  const [clipUrl, setClipUrl] = useState("");
+  const [responses, setResponses] = useState({}); // teamId -> { problem, link, concept, risks, benefit }
+  const [oralScores, setOralScores] = useState({}); // teamId -> 0..30
+
+  const writtenMax = 60; // sheet total (4 qs x 5pts x 3 clips) from spec
+
+  const scoreTeam = (teamId) => {
+    const written = clamp(Number(responses[teamId]?.written || 0), 0, writtenMax);
+    const oral = clamp(Number(oralScores[teamId] || 0), 0, 30);
+    const raw = written + oral; // /90
+    const norm = normalizeTo25(raw, 90);
+    setTeams((ts) => ts.map((t) => (t.id === teamId ? { ...t, r2: { written, oral, raw, norm } } : t)));
+  };
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2"><Info className="h-5 w-5"/>Round 2 · AI in Action (Clips + Analysis)</CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        <div className="grid md:grid-cols-3 gap-4">
+          <div className="md:col-span-2 space-y-3 p-4 rounded-2xl bg-white border">
+            <Label>Clip / Demo URL (YouTube / local)</Label>
+            <Input placeholder="https://..." value={clipUrl} onChange={(e)=>setClipUrl(e.target.value)} disabled={readOnly} />
+            <div className="aspect-video rounded-xl bg-slate-100 flex items-center justify-center text-slate-500">
+              {clipUrl ? <video src={clipUrl} controls className="w-full h-full rounded-xl"/> : <span>Paste a clip URL or play offline. Ask teams to observe & take notes.</span>}
+            </div>
+            <div className="text-sm text-slate-600">
+              <p className="mb-1 font-medium">Guiding Questions:</p>
+              <ul className="list-disc pl-5 space-y-1">
+                <li>What problem is AI solving here?</li>
+                <li>Which engineering branch is involved?</li>
+                <li>What AI concept is used? (ML / NLP / CV / Robotics / Analytics)</li>
+                <li>Benefits & risks?</li>
+              </ul>
+            </div>
+          </div>
+
+          <div className="space-y-3">
+            {teams.map((t) => (
+              <div key={t.id} className="p-3 rounded-xl border bg-white space-y-2">
+                <div className="flex items-center justify-between"><span className="font-medium">{t.name}</span><Badge variant="outline">{t.r2.norm}/25</Badge></div>
+                <Label className="text-xs">Written sheet score (0–60)</Label>
+                <Input type="number" min={0} max={60} value={responses[t.id]?.written ?? ""} onChange={(e)=>setResponses((r)=>({ ...r, [t.id]: { ...(r[t.id]||{}), written: e.target.value } }))} disabled={readOnly} />
+                <Label className="text-xs">Oral presentation (0–30)</Label>
+                <Input type="number" min={0} max={30} value={oralScores[t.id] ?? ""} onChange={(e)=>setOralScores((s)=>({ ...s, [t.id]: e.target.value }))} disabled={readOnly} />
+                {!readOnly && <Button onClick={()=>scoreTeam(t.id)} className="w-full">Update Score</Button>}
+              </div>
+            ))}
+          </div>
+        </div>
+      </CardContent>
+    </Card>
+  )
+}
+
+// ----------------------- ROUND 3: AI Solves It -----------------------
+function Round3({ teams, setTeams, readOnly }){
+  const THEMES = [
+    { title: "Smart Classroom", hint: "AI tutor detects low engagement & suggests micro‑quizzes." },
+    { title: "Eco‑Engineering", hint: "AI camera sorts recyclable vs non‑recyclable waste." },
+    { title: "Health & Wellbeing", hint: "AI monitors routines and suggests sleep/stress habits." },
+    { title: "Road Safety", hint: "Drowsiness detection & alerts for drivers." },
+    { title: "Learning for All", hint: "NLP translator for regional‑language explanations." },
+  ];
+  const [assigned, setAssigned] = useState({}); // teamId -> theme idx
+  const [rubric, setRubric] = useState({}); // teamId -> { p:0..5, c:0..10, f:0..10, pres:0..5 }
+
+  const scoreTeam = (teamId) => {
+    const r = rubric[teamId] || { p:0, c:0, f:0, pres:0 };
+    const raw = clamp(Number(r.p),0,5) + clamp(Number(r.c),0,10) + clamp(Number(r.f),0,10) + clamp(Number(r.pres),0,5);
+    const norm = normalizeTo25(raw, 30);
+    setTeams((ts) => ts.map((t) => (t.id === teamId ? { ...t, r3: { raw, norm } } : t)));
+  };
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2"><Sparkles className="h-5 w-5"/>Round 3 · "AI Solves It!" (Pitch)</CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        <div className="grid md:grid-cols-3 gap-4">
+          <div className="md:col-span-2 p-4 rounded-2xl border bg-white">
+            <p className="text-sm text-slate-600 mb-3">Assign a theme to each team (draw lots or choose). 12 min brainstorm → 2 min pitch → 30s Q&A.</p>
+            <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
+              {THEMES.map((t, i) => (
+                <div key={i} className="p-3 rounded-xl border">
+                  <div className="font-semibold">{t.title}</div>
+                  <div className="text-xs text-slate-600">{t.hint}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="space-y-3">
+            {teams.map((t) => (
+              <div key={t.id} className="p-3 rounded-xl border bg-white space-y-2">
+                <div className="flex items-center justify-between"><span className="font-medium">{t.name}</span><Badge variant="outline">{t.r3.norm}/25</Badge></div>
+                <Label className="text-xs">Assigned Theme</Label>
+                <Select value={String(assigned[t.id] ?? "")} onValueChange={(v)=>setAssigned((a)=>({ ...a, [t.id]: Number(v) }))}>
+                  <SelectTrigger disabled={readOnly}><SelectValue placeholder="Pick theme"/></SelectTrigger>
+                  <SelectContent>
+                    {THEMES.map((th,idx)=>(<SelectItem key={idx} value={String(idx)}>{th.title}</SelectItem>))}
+                  </SelectContent>
+                </Select>
+                <div className="grid grid-cols-4 gap-2 items-end">
+                  <div>
+                    <Label className="text-xs">Problem (0–5)</Label>
+                    <Input type="number" min={0} max={5} value={rubric[t.id]?.p ?? ""} onChange={(e)=>setRubric((r)=>({ ...r, [t.id]: { ...(r[t.id]||{}), p:e.target.value } }))} disabled={readOnly} />
+                  </div>
+                  <div>
+                    <Label className="text-xs">Creativity (0–10)</Label>
+                    <Input type="number" min={0} max={10} value={rubric[t.id]?.c ?? ""} onChange={(e)=>setRubric((r)=>({ ...r, [t.id]: { ...(r[t.id]||{}), c:e.target.value } }))} disabled={readOnly} />
+                  </div>
+                  <div>
+                    <Label className="text-xs">Feasibility (0–10)</Label>
+                    <Input type="number" min={0} max={10} value={rubric[t.id]?.f ?? ""} onChange={(e)=>setRubric((r)=>({ ...r, [t.id]: { ...(r[t.id]||{}), f:e.target.value } }))} disabled={readOnly} />
+                  </div>
+                  <div>
+                    <Label className="text-xs">Presentation (0–5)</Label>
+                    <Input type="number" min={0} max={5} value={rubric[t.id]?.pres ?? ""} onChange={(e)=>setRubric((r)=>({ ...r, [t.id]: { ...(r[t.id]||{}), pres:e.target.value } }))} disabled={readOnly} />
+                  </div>
+                </div>
+                {!readOnly && <Button onClick={()=>scoreTeam(t.id)} className="w-full">Update Score</Button>}
+              </div>
+            ))}
+          </div>
+        </div>
+      </CardContent>
+    </Card>
+  )
+}
+
+// ----------------------- ROUND 4: Finale -----------------------
+function Round4({ teams, setTeams, readOnly }){
+  const [stage, setStage] = useState(1); // 1..3
+  const [teamScores, setTeamScores] = useState({}); // teamId -> raw points this round
+  const [lockBuzz, setLockBuzz] = useState(false);
+
+  const addScore = (teamId, delta) => setTeamScores((s) => ({ ...s, [teamId]: (s[teamId]||0) + delta }));
+
+  const normalizeAndSave = () => {
+    const maxPossible = 155; // from spec
+    const updated = teams.map((t) => {
+      const raw = teamScores[t.id] || 0;
+      const norm = normalizeTo25(raw, maxPossible);
+      return { ...t, r4: { raw, norm } };
+    });
+    setTeams(updated);
+  };
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2"><Play className="h-5 w-5"/>Finale · Rapid Fire (3 Stages)</CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        <div className="flex items-center gap-2">
+          {!readOnly && (
+            <>
+              <Button variant={stage===1?"default":"outline"} onClick={()=>setStage(1)}>Stage 1</Button>
+              <Button variant={stage===2?"default":"outline"} onClick={()=>setStage(2)}>Stage 2</Button>
+              <Button variant={stage===3?"default":"outline"} onClick={()=>setStage(3)}>Stage 3</Button>
+              <Button onClick={normalizeAndSave} className="ml-auto">Save Round 4 Scores</Button>
+            </>
+          )}
+          {readOnly && <Badge variant="outline">Waiting for host updates…</Badge>}
+        </div>
+
+        {!readOnly && stage === 1 && <Stage1Panel teams={teams} addScore={addScore} />}
+        {!readOnly && stage === 2 && <Stage2Panel teams={teams} addScore={addScore} />}
+        {!readOnly && stage === 3 && <Stage3Panel teams={teams} addScore={addScore} lockBuzz={lockBuzz} setLockBuzz={setLockBuzz} />}
+
+        <div className="grid md:grid-cols-3 gap-3">
+          {teams.map((t) => (
+            <div key={t.id} className="p-3 rounded-xl border bg-white flex items-center justify-between">
+              <div>
+                <div className="font-medium">{t.name}</div>
+                <div className="text-xs text-slate-600">This round: {teamScores[t.id] || 0} raw</div>
+              </div>
+              <Badge variant="outline">Final Norm: {t.r4.norm}/25</Badge>
+            </div>
+          ))}
+        </div>
+      </CardContent>
+    </Card>
+  )
+}
+
+function Stage1Panel({ teams, addScore }){
+  const [idx, setIdx] = useState(0);
+  const q = STAGE1_QS[idx];
+  return (
+    <div className="p-4 rounded-2xl border bg-white space-y-3">
+      <div className="flex items-center justify-between">
+        <div className="text-slate-500 text-sm">Quick Thinkers · Q{idx+1}/{STAGE1_QS.length}</div>
+        <div className="flex gap-2">
+          <Button variant="outline" onClick={()=>setIdx((i)=>clamp(i-1,0,STAGE1_QS.length-1))}>Prev</Button>
+          <Button onClick={()=>setIdx((i)=>clamp(i+1,0,STAGE1_QS.length-1))}>Next</Button>
+        </div>
+      </div>
+      <div className="text-xl font-semibold">{q.q}</div>
+      <div className="text-slate-600">Answer: <span className="font-medium">{q.a}</span></div>
+      <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-2">
+        {teams.map((t) => (
+          <div key={t.id} className="p-3 rounded-xl border flex items-center justify-between">
+            <div className="font-medium">{t.name}</div>
+            <div className="flex gap-2">
+              <Button size="sm" variant="outline" onClick={()=>addScore(t.id, 10)}>+10</Button>
+              <Button size="sm" variant="outline" onClick={()=>addScore(t.id, 0)}>Pass</Button>
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+function Stage2Panel({ teams, addScore }){
+  const [idx, setIdx] = useState(0);
+  const q = STAGE2_VISUAL[idx];
+  return (
+    <div className="p-4 rounded-2xl border bg-white space-y-3">
+      <div className="flex items-center justify-between">
+        <div className="text-slate-500 text-sm">Visual Decode · Item {idx+1}/{STAGE2_VISUAL.length}</div>
+        <div className="flex gap-2">
+          <Button variant="outline" onClick={()=>setIdx((i)=>clamp(i-1,0,STAGE2_VISUAL.length-1))}>Prev</Button>
+          <Button onClick={()=>setIdx((i)=>clamp(i+1,0,STAGE2_VISUAL.length-1))}>Next</Button>
+        </div>
+      </div>
+      <div className="text-xl font-semibold">Prompt: {q.prompt}</div>
+      <div className="text-slate-600">Expected: <span className="font-medium">{q.expect}</span></div>
+      <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-2">
+        {teams.map((t) => (
+          <div key={t.id} className="p-3 rounded-xl border flex items-center justify-between">
+            <div className="font-medium">{t.name}</div>
+            <div className="flex gap-2">
+              <Button size="sm" variant="outline" onClick={()=>addScore(t.id, 15)}>+15</Button>
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
+function Stage3Panel({ teams, addScore, lockBuzz, setLockBuzz }){
+  const [idx, setIdx] = useState(0);
+  const q = STAGE3_BUZZ[idx];
+  return (
+    <div className="p-4 rounded-2xl border bg-white space-y-3">
+      <div className="flex items-center justify-between">
+        <div className="text-slate-500 text-sm">AI Futures (Buzzer) · Q{idx+1}/{STAGE3_BUZZ.length}</div>
+        <div className="flex gap-2">
+          <Button variant="outline" onClick={()=>setIdx((i)=>clamp(i-1,0,STAGE3_BUZZ.length-1))}>Prev</Button>
+          <Button onClick={()=>{ setIdx((i)=>clamp(i+1,0,STAGE3_BUZZ.length-1)); setLockBuzz(false); }}>Next</Button>
+        </div>
+      </div>
+      <div className="text-xl font-semibold">{q.q}</div>
+      <div className="text-slate-600">Expected: <span className="font-medium">{q.a}</span></div>
+      <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-2">
+        {teams.map((t) => (
+          <div key={t.id} className={clsx("p-3 rounded-xl border flex items-center justify-between", lockBuzz && "opacity-60")}>
+            <div className="font-medium">{t.name}</div>
+            <div className="flex gap-2">
+              <Button size="sm" onClick={()=>{ if(!lockBuzz){ addScore(t.id, 20); setLockBuzz(true); } }}>Buzz +20</Button>
+              <Button size="sm" variant="destructive" onClick={()=>addScore(t.id, -10)}>−10</Button>
+            </div>
+          </div>
+        ))}
+      </div>
+      <p className="text-xs text-slate-500">Use <b>Buzz +20</b> for the first correct team; apply <b>−10</b> for incorrect buzzes. Toggle lock by moving to <i>Next</i>.</p>
+    </div>
+  )
+}
+
+// ----------------------- DEV TESTS (Sanity) -----------------------
+function DevTests(){
+  // very small inline test runner shown in UI
+  const tests = [] as Array<{name:string, pass:boolean, note?:string}>;
+
+  const assert = (name: string, cond: boolean, note?: string) => tests.push({ name, pass: !!cond, note });
+
+  // normalizeTo25 tests
+  assert("normalizeTo25: 0/100 -> 0", normalizeTo25(0,100) === 0);
+  assert("normalizeTo25: 50/100 -> 13", normalizeTo25(50,100) === 13, `got ${normalizeTo25(50,100)}`);
+  assert("normalizeTo25: 100/100 -> 25", normalizeTo25(100,100) === 25);
+  assert("normalizeTo25: denom 0 -> 0", normalizeTo25(10,0) === 0);
+
+  // clamp tests
+  assert("clamp low", clamp(-5,0,10) === 0);
+  assert("clamp mid", clamp(5,0,10) === 5);
+  assert("clamp high", clamp(50,0,10) === 10);
+
+  // parseMembers tests
+  const pm = parseMembers("A,B;C\nD  ,  E");
+  assert("parseMembers length 5", pm.length === 5, `len=${pm.length}`);
+  assert("parseMembers trims", pm[0] === "A" && pm[4] === "E", pm.join("|"));
+
+  // toCSV tests
+  const csv = toCSV([{a:1,b:"x,y"},{a:2,b:'"q"'}]);
+  assert("toCSV has header a,b", csv.split("\n")[0] === "a,b", csv);
+  assert("toCSV escapes comma/quotes", csv.includes('"x,y"') && csv.includes('""q""'), csv);
+
+  // round1 aggregation test – 3 questions answered correctly with full time left
+  const rawMax = 1000 * ROUND1_QS.length;
+  const sampleRaw = 3 * Math.round(1000 * (0.7 + 0.3 * 1));
+  const norm = normalizeTo25(sampleRaw, rawMax);
+  assert("round1 normalization within bounds", norm >= 0 && norm <= 25, `norm=${norm}`);
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2"><Bug className="h-5 w-5"/>Developer Tests</CardTitle>
+      </CardHeader>
+      <CardContent>
+        <div className="grid md:grid-cols-2 gap-2">
+          {tests.map((t, i) => (
+            <div key={i} className={clsx("p-2 rounded border text-sm", t.pass ? "border-emerald-300 bg-emerald-50" : "border-rose-300 bg-rose-50") }>
+              <div className="font-medium">{t.pass ? "PASS" : "FAIL"}: {t.name}</div>
+              {t.note && <div className="text-xs text-slate-600">{t.note}</div>}
+            </div>
+          ))}
+        </div>
+      </CardContent>
+    </Card>
+  )
+}
